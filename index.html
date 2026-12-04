@@ -238,6 +238,14 @@ input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);ou
     <button class="btn sec" id="auCancel" type="button">Cancelar</button></div>
 </div></div>
 
+<div class="overlay" id="ovDatos"><div class="modal" style="max-width:560px">
+  <h2 style="margin:0 0 6px;color:var(--ink);text-transform:none;font-size:19px;letter-spacing:0">Datos de la solicitud</h2>
+  <div class="msg warn" style="margin-top:4px">Gerencia necesita la imagen y también este texto. Si el texto no llegó con la imagen, toca Copiar datos y pégalo en el mismo chat, sin cambiarlo.</div>
+  <textarea id="dsTexto" readonly rows="8" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;margin-top:8px"></textarea>
+  <div class="row" style="margin-top:12px"><button class="btn" id="dsCopiar" type="button">Copiar datos</button>
+    <button class="btn sec" id="dsCerrar" type="button">Cerrar</button></div>
+</div></div>
+
 <div class="overlay" id="ovVence"><div class="modal" style="max-width:480px">
   <h2>Actualiza los precios</h2>
   <div id="vnTexto" class="msg bad"></div>
@@ -596,11 +604,12 @@ function ofertaCanvas(cli, lineas, pag = 1, npag = 1, totalGral = null) {
   ctx.strokeStyle = "#16202c"; ctx.lineWidth = 3; ctx.strokeRect(1.5, 1.5, W - 3, H - 3);
   return cv;
 }
-async function compartirOfertas(cvs, cli, pref = "oferta", titulo = "Oferta de precios") {   // varias imagenes en un solo envio
+async function compartirOfertas(cvs, cli, pref = "oferta", titulo = "Oferta de precios", texto = "") {   // varias imagenes en un solo envio
   const base = pref + "_" + norm(cli[3]).replace(/[^a-z0-9]+/g, "_").slice(0, 30) + "_" + isoDate(new Date());
   const blobs = await Promise.all(cvs.map(cv => new Promise(r => cv.toBlob(r, "image/png"))));
   const files = blobs.map((b, i) => new File([b], base + (cvs.length > 1 ? "_p" + (i + 1) : "") + ".png", { type: "image/png" }));
-  try { if (navigator.canShare && navigator.canShare({ files })) { await navigator.share({ files, title: titulo }); return; } }
+  const envio = texto ? { files, title: titulo, text: texto } : { files, title: titulo };
+  try { if (navigator.canShare && navigator.canShare({ files })) { await navigator.share(envio); return; } }
   catch (e) { if (e && e.name === "AbortError") return; }
   files.forEach((f, i) => setTimeout(() => { const a = document.createElement("a"); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); }, i * 500));
   toast(files.length > 1 ? files.length + " imagenes descargadas" : "Imagen descargada");
@@ -728,6 +737,28 @@ function solicitudCanvas(cli, lineas, nota, totalGral) {
   dibujar(cv.getContext("2d"), H);
   return cv;
 }
+// Texto de la solicitud: lo lee la macro "Cargar Solicitud" del libro de Gerencia (formato version 1). Sin costos.
+function textoSolicitud(cli, cat, lineas, nota, totalGral) {
+  const lim = s => String(s == null ? "" : s).replace(/[|\r\n#]+/g, " ").trim();
+  const iso = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  const hoy = new Date(), lp = DATA && DATA.generado ? iso(new Date(DATA.generado)) : "-";
+  const out = ["SOLICITUD INTERNA MASACA. NO ENVIAR AL CLIENTE.", "#MASACA-SOL|1",
+    ["CLI", lim(cli[2]), lim(cat), lim(cli[3])].join("|"),
+    ["FEC", iso(hoy), pad(hoy.getHours()) + ":" + pad(hoy.getMinutes()), lp].join("|")];
+  if (lim(nota)) out.push("NOTA|" + lim(nota));
+  lineas.forEach((l, k) => out.push(["L", k + 1, lim(l.cod), l.target.toFixed(2), String(l.cant), l.lista.toFixed(2)].join("|")));
+  out.push(["TOT", lineas.length, totalGral.toFixed(2)].join("|"), "#FIN-SOL");
+  return out.join("\n");
+}
+async function copiarDatos(avisar) {
+  const t = $("#dsTexto");
+  let ok = false;
+  try { await navigator.clipboard.writeText(t.value); ok = true; }
+  catch (e) { try { t.focus(); t.select(); ok = document.execCommand("copy"); } catch (e2) { ok = false; } }
+  if (avisar) toast(ok ? "Datos copiados. Pégalos en el chat." : "No se pudo copiar: selecciona el texto y cópialo a mano.");
+}
+$("#dsCopiar").onclick = () => copiarDatos(true);
+$("#dsCerrar").onclick = () => $("#ovDatos").classList.remove("on");
 function textoRestriccion(it, pl, v) {   // texto en vivo bajo el campo Target
   if (!(pl > 0)) return { c: "bad", t: "Sin precio de lista para esta categoria: no se puede solicitar." };
   if (!(v > 0)) return { c: "", t: "" };
@@ -776,7 +807,9 @@ $("#auOk").onclick = () => {
   if (!lineas.length) return err("Escribe al menos un precio target.");
   const nota = $("#auNota").value.trim(), tg = lineas.reduce((s, l) => s + rd(l.target * l.cant), 0), cvs = [solicitudCanvas(cli, lineas, nota, tg)];   // una sola imagen
   $("#ovAut").classList.remove("on");
-  compartirOfertas(cvs, cli, "SOLICITUD_AUTORIZACION", "Solicitud de autorización de precios");
+  const datos = textoSolicitud(cli, categoriaActiva(), lineas, nota, tg);
+  $("#dsTexto").value = datos; $("#ovDatos").classList.add("on"); copiarDatos(false);
+  compartirOfertas(cvs, cli, "SOLICITUD_AUTORIZACION", "Solicitud de autorización de precios", datos);
 };
 $("#pAutorizar").onclick = () => {
   if (!CALC.sku) return toast("Elige un articulo primero");
