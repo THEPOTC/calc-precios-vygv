@@ -351,7 +351,7 @@ async function idbDel(k) { const db = await idb(); return new Promise((res, rej)
 // (IndexedDB "precios-vendedores" y claves "pv_"), distinto al de las apps de gerencia, aunque esten en el mismo sitio web.
 // item = [codigo, nombre, costo(siempre null aqui), descMax, stock(siempre null aqui), categoria, subcategoria, activo, AAA, A, B, C]
 // cliente = [vendedor, zona, codigo, nombre, categ, grupo]
-const VERSION_APP = "Vendedores 2.7";
+const VERSION_APP = "Vendedores 2.7.1";
 let DATA = null, BLOB = null, IDX = new Map(), SRCH = [];
 let CFG = Object.assign({ categoria: "AAA", cliente: "" }, lsGet("cfg", {}));
 let CALC = { sku: null, valor: 0 };
@@ -574,7 +574,8 @@ function wrap(ctx, text, maxW) {
 /* ====================== v2.7: QR de la lista y cotizacion con autorizacion ====================== */
 /* ---- lectura de textos MASACA (QR copiado desde el telefono o desde Recortes de Windows) ---- */
 const NUM_OK = /^\d+(\.\d+)?$/;
-const KEYS_MASACA = /^(DOC|CLI|TOT|FEC|VAL|CON|LIN|SKU|UN|PU|IVA):(.*)$/;
+const lQR = s => String(s == null ? "" : s).replace(/[\r\n]+/g, " ").trim();
+const KEYS_MASACA = /^(DOC|CLI|TOT|FEC|VAL|CON|LIN|SKU|UN|PU|IVA|CQ):(.*)$/;
 function isoFecha(s) {
   s = String(s || "").trim(); let m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
   if (!m) { m = /^(\d{2})[\/-](\d{2})[\/-](\d{4})$/.exec(s); if (m) m = [0, m[3], m[2], m[1]]; }
@@ -675,7 +676,10 @@ function procesarLista(txt) {
   LINES = v.lineas.map(l => {
     const pl = precioLista(l.it, cat);
     if (!(pl > 0)) { sinLista++; return { sku: l.it[0], cant: l.cant, valor: l.it[3] }; }
-    const valor = 1 - l.precio / pl; if (valor > l.it[3] + 1e-6) exceso++;
+    let valor = 1 - l.precio / pl;
+    // el precio del QR viene redondeado a 2 decimales: si es el precio minimo redondeado, el descuento es exactamente el maximo (no un exceso)
+    if (valor > l.it[3] && l.precio >= rd(pl * (1 - l.it[3])) - 1e-9) valor = l.it[3];
+    if (valor > l.it[3] + 1e-6) exceso++;
     return { sku: l.it[0], cant: l.cant, valor };
   });
   saveLines(); renderAll(); showTab("lista");
@@ -702,23 +706,33 @@ function procesarAutz(txt) {
   if (!val || !fec) return "Las fechas del código no son válidas.";
   if (val < isoDate(new Date())) return "La autorización venció el " + fmtISO(val) + ". Pide una nueva a Gerencia.";
   if (!NUM_OK.test(k.TOT)) return "El total del código no es válido.";
-  let lin, iva = false, tol;
+  let lin, tol; const iva = k.IVA === "SI";
   if (k.SKU) {
     if (!NUM_OK.test(k.UN || "") || !NUM_OK.test(k.PU || "")) return "Unidades o precio no válidos en el código.";
-    iva = k.IVA === "SI"; lin = [{ sku: k.SKU, cant: k.UN, precio: k.PU }]; tol = 0.005 * +k.UN * (iva ? 1.13 : 1) + 0.02;
+    lin = [{ sku: k.SKU, cant: k.UN, precio: k.PU }]; tol = 0.005 * +k.UN * (k.IVA === "SI" ? 1.13 : 1) + 0.02;
   } else {
     if (!k.LIN) return "Esta autorización no trae el detalle de líneas (imagen anterior al cambio del libro, o con demasiadas líneas para caber en el QR). Pide a Gerencia que la genere de nuevo.";
     if (!/^\d+$/.test(k.LIN) || +k.LIN !== r.lin.length) return "El texto está incompleto: dice " + k.LIN + " líneas y trae " + r.lin.length + ".";
     if (r.lin.length > MAX_LINEAS) return "La autorización trae más de " + MAX_LINEAS + " líneas.";
-    lin = r.lin; tol = lin.reduce((a, l) => a + 0.005 * (+l.cant || 0), 0) + 0.01 * lin.length;
+    lin = r.lin; tol = (lin.reduce((a, l) => a + 0.005 * (+l.cant || 0), 0) + 0.01 * lin.length) * (k.IVA === "SI" ? 1.13 : 1);
   }
   const v = revisarLineasMasaca(lin); if (v.err) return v.err;
   const esp = totalMasaca(v.lineas) * (iva ? 1.13 : 1);
   if (Math.abs(esp - +k.TOT) > tol) return "El total del código (" + money(+k.TOT) + ") no cuadra con las líneas (" + money(esp) + "). El texto está alterado o incompleto.";
   if (AUTZ && AUTZ.con !== k.CON && !confirm("Ya hay una autorización cargada (" + AUTZ.con + "). Se reemplaza por " + k.CON + ". ¿Continuar?")) { toast("No se cargó nada"); return ""; }
-  AUTZ = { con: k.CON, doc: k.DOC || "", cli: cli[2], fec, val, tot: +k.TOT, iva, lines: v.lineas.map(l => ({ sku: l.it[0], cant0: l.cant, precio: l.precio, cant: l.cant })) };
+  // CQ: cantidades ya cotizadas (QR de una cotizacion de esta app); solo se usan si todas caen dentro del rango de +-15%
+  let cq = null;
+  if (k.CQ) { const a = k.CQ.split(",").map(x => x.trim()); if (a.length === v.lineas.length && a.every(x => NUM_OK.test(x)) && a.every((x, i) => { const lm = limitesCant(v.lineas[i].cant); return +x > 0 && +x >= lm.lo - 1e-9 && +x <= lm.hi + 1e-9 && Math.abs(+x * 100 - Math.round(+x * 100)) < 1e-7; })) cq = a.map(Number); }
+  AUTZ = { con: k.CON, doc: k.DOC || "", cli: cli[2], fec, val, tot: +k.TOT, iva, lines: v.lineas.map((l, i) => ({ sku: l.it[0], cant0: l.cant, precio: l.precio, cant: cq ? cq[i] : l.cant })) };
   saveAutz(); renderAutz(); toast("Autorización cargada");
   return "";
+}
+// Texto del QR de la cotizacion autorizada: la misma autorizacion (cantidades autorizadas) mas CQ con las cantidades cotizadas.
+// Solo la lee la pestana Con autorizacion, que mantiene precios fijos y el rango de +-15%.
+function textoAutz(z) {
+  if (z.lines.some(l => /[*\r\n]/.test(l.sku))) return "";
+  return "MASACA AUT\n" + (z.doc ? "DOC:" + lQR(z.doc) + "\n" : "") + "CLI:" + z.cli + "\nTOT:" + z.tot.toFixed(2) + (z.iva ? "\nIVA:SI" : "") + "\nFEC:" + z.fec + "\nVAL:" + z.val + "\nCON:" + lQR(z.con) +
+    "\nLIN:" + z.lines.length + "\n" + z.lines.map(l => l.sku + "*" + String(rd(l.cant0, 3)) + "*" + String(l.precio)).join("\n") + "\nCQ:" + z.lines.map(l => String(rd(+l.cant, 2))).join(",");
 }
 function estadoAutz() {
   const z = AUTZ; if (!z) return null;
@@ -788,7 +802,9 @@ function generarOfertaAutz() {
   const z = AUTZ, lineas = z.lines.map((l, i) => { const it = getItem(l.sku), c = +l.cant, x = lineaVend(l.precio, c); return { cod: it[0], desc: it[1], precio: rd(l.precio), cant: c, final: x.final }; });
   const n = Math.ceil(lineas.length / POR_IMAGEN), tg = lineas.reduce((a, l) => a + l.final, 0), cvs = [];
   const hasta = new Date(+z.val.slice(0, 4), +z.val.slice(5, 7) - 1, +z.val.slice(8, 10));
-  const ex = { hasta, linea2: "Precios especiales autorizados. Ref. " + z.con + ". Precios en colones." };
+  const t = textoAutz(z), qr = t ? crearQRTexto(t, 520, 4) : null;
+  if (!qr) toast("La imagen sale SIN código QR (no cupo o hay un SKU con asterisco)");
+  const ex = { hasta, linea2: "Precios especiales autorizados. Ref. " + z.con + ". Precios en colones.", qr, cap: ["Uso de MASACA: permite recuperar esta cotización con", "los precios autorizados sin digitarla de nuevo.", "No lo recorte."] };
   for (let k = 0; k < n; k++) cvs.push(ofertaCanvas(st.cli, lineas.slice(k * POR_IMAGEN, (k + 1) * POR_IMAGEN), k + 1, n, tg, ex));
   compartirOfertas(cvs, st.cli, "oferta_aut");
 }
@@ -846,8 +862,8 @@ function ofertaCanvas(cli, lineas, pag = 1, npag = 1, totalGral = null, ex = {})
     const qy = y + 70 + 18;
     ctx.drawImage(ex.qr, W - pad0 - ex.qr.width, qy);
     ctx.textAlign = "left"; ctx.fillStyle = "#16202c"; ctx.font = "bold 20px sans-serif"; ctx.fillText("Código de esta cotización", pad0, qy + 40);
-    ctx.fillStyle = "#5d6b7c"; ctx.font = "17px sans-serif"; ctx.fillText("Uso de MASACA: permite recuperar la lista sin digitarla de nuevo.", pad0, qy + 68);
-    ctx.fillText("No lo recorte.", pad0, qy + 92);
+    ctx.fillStyle = "#5d6b7c"; ctx.font = "17px sans-serif";
+    (ex.cap || ["Uso de MASACA: permite recuperar la lista sin digitarla de nuevo.", "No lo recorte."]).forEach((tx, i) => ctx.fillText(tx, pad0, qy + 68 + i * 24));
   }
   ctx.strokeStyle = "#16202c"; ctx.lineWidth = 3; ctx.strokeRect(1.5, 1.5, W - 3, H - 3);
   return cv;
