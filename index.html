@@ -351,7 +351,7 @@ async function idbDel(k) { const db = await idb(); return new Promise((res, rej)
 // (IndexedDB "precios-vendedores" y claves "pv_"), distinto al de las apps de gerencia, aunque esten en el mismo sitio web.
 // item = [codigo, nombre, costo(siempre null aqui), descMax, stock(siempre null aqui), categoria, subcategoria, activo, AAA, A, B, C]
 // cliente = [vendedor, zona, codigo, nombre, categ, grupo]
-const VERSION_APP = "Vendedores 2.7.1";
+const VERSION_APP = "Vendedores 2.8";
 let DATA = null, BLOB = null, IDX = new Map(), SRCH = [];
 let CFG = Object.assign({ categoria: "AAA", cliente: "" }, lsGet("cfg", {}));
 let CALC = { sku: null, valor: 0 };
@@ -691,10 +691,7 @@ $("#lDesdeQR").onclick = () => leerCodigo("Cargar lista desde QR", AYUDA_QR, pro
 /* ---- Cotizacion con autorizacion ---- */
 let AUTZ = lsGet("autz", null);
 const saveAutz = () => lsSet("autz", AUTZ);
-function limitesCant(c) {   // +-15% sobre la cantidad autorizada
-  if (Number.isInteger(c)) return { lo: Math.ceil(c * 0.85 - 1e-9), hi: Math.floor(c * 1.15 + 1e-9) };
-  return { lo: Math.ceil(c * 85 - 1e-9) / 100, hi: Math.floor(c * 115 + 1e-9) / 100 };
-}
+const MIN_TOTAL_AUTZ = 0.9;   // el total a cotizar no puede bajar de 90% del total autorizado
 function procesarAutz(txt) {
   const r = parsearMasaca(txt); if (r.err) return r.err;
   if (r.tipo !== "AUT") return "Este código es de una lista. Úsalo en la pestaña Lista, con Cargar lista desde QR.";
@@ -720,15 +717,15 @@ function procesarAutz(txt) {
   const esp = totalMasaca(v.lineas) * (iva ? 1.13 : 1);
   if (Math.abs(esp - +k.TOT) > tol) return "El total del código (" + money(+k.TOT) + ") no cuadra con las líneas (" + money(esp) + "). El texto está alterado o incompleto.";
   if (AUTZ && AUTZ.con !== k.CON && !confirm("Ya hay una autorización cargada (" + AUTZ.con + "). Se reemplaza por " + k.CON + ". ¿Continuar?")) { toast("No se cargó nada"); return ""; }
-  // CQ: cantidades ya cotizadas (QR de una cotizacion de esta app); solo se usan si todas caen dentro del rango de +-15%
+  // CQ: cantidades ya cotizadas (QR de una cotizacion de esta app); solo se usan si todas son numeros positivos con maximo 2 decimales
   let cq = null;
-  if (k.CQ) { const a = k.CQ.split(",").map(x => x.trim()); if (a.length === v.lineas.length && a.every(x => NUM_OK.test(x)) && a.every((x, i) => { const lm = limitesCant(v.lineas[i].cant); return +x > 0 && +x >= lm.lo - 1e-9 && +x <= lm.hi + 1e-9 && Math.abs(+x * 100 - Math.round(+x * 100)) < 1e-7; })) cq = a.map(Number); }
+  if (k.CQ) { const a = k.CQ.split(",").map(x => x.trim()); if (a.length === v.lineas.length && a.every(x => NUM_OK.test(x)) && a.every(x => +x > 0 && Math.abs(+x * 100 - Math.round(+x * 100)) < 1e-7)) cq = a.map(Number); }
   AUTZ = { con: k.CON, doc: k.DOC || "", cli: cli[2], fec, val, tot: +k.TOT, iva, lines: v.lineas.map((l, i) => ({ sku: l.it[0], cant0: l.cant, precio: l.precio, cant: cq ? cq[i] : l.cant })) };
   saveAutz(); renderAutz(); toast("Autorización cargada");
   return "";
 }
 // Texto del QR de la cotizacion autorizada: la misma autorizacion (cantidades autorizadas) mas CQ con las cantidades cotizadas.
-// Solo la lee la pestana Con autorizacion, que mantiene precios fijos y el rango de +-15%.
+// Solo la lee la pestana Con autorizacion, que mantiene precios fijos y exige un total no menor a 90% del autorizado.
 function textoAutz(z) {
   if (z.lines.some(l => /[*\r\n]/.test(l.sku))) return "";
   return "MASACA AUT\n" + (z.doc ? "DOC:" + lQR(z.doc) + "\n" : "") + "CLI:" + z.cli + "\nTOT:" + z.tot.toFixed(2) + (z.iva ? "\nIVA:SI" : "") + "\nFEC:" + z.fec + "\nVAL:" + z.val + "\nCON:" + lQR(z.con) +
@@ -740,22 +737,23 @@ function estadoAutz() {
   let ok = !!cli && !venc, motivo = !cli ? "El cliente de la autorización no está en los datos." : venc ? "La autorización venció el " + fmtISO(z.val) + "." : "";
   let base = 0, base0 = 0;
   const filas = z.lines.map(l => {
-    const it = getItem(l.sku), lim = limitesCant(l.cant0), c = +l.cant;
+    const it = getItem(l.sku), c = +l.cant;
     let msg = ""; if (!it) msg = "SKU ya no existe en los datos"; else if (!(c > 0)) msg = "Escribe la cantidad";
-    else if (c < lim.lo - 1e-9 || c > lim.hi + 1e-9) msg = "Fuera del rango permitido (" + lim.lo + " a " + lim.hi + ")";
     else if (Math.abs(c * 100 - Math.round(c * 100)) > 1e-7) msg = "Máximo 2 decimales";
     if (msg && ok) { ok = false; motivo = msg + " en " + l.sku + "."; }
     const b = c > 0 ? lineaVend(l.precio, c).base : 0; base += b; base0 += lineaVend(l.precio, l.cant0).base;
-    return { it, lim, msg, base: b };
+    return { it, msg, base: b };
   });
-  return { cli, venc, ok, motivo, filas, base: rd(base), base0: rd(base0), fin: rd(base * IVA) };
+  const bajo = base0 > 0 && rd(base) < rd(base0 * MIN_TOTAL_AUTZ) - 0.005;
+  if (bajo && ok) { ok = false; motivo = "El total a cotizar (" + money(rd(base)) + ") es menor al 90% del total autorizado (mínimo " + money(rd(base0 * MIN_TOTAL_AUTZ)) + "). Para este negocio debe volver a pedir autorización a Gerencia."; }
+  return { cli, venc, ok, motivo, bajo, filas, base: rd(base), base0: rd(base0), min: rd(base0 * MIN_TOTAL_AUTZ), fin: rd(base * IVA) };
 }
 function renderAutz() {
   const cont = $("#zBody"); if (!cont) return;
   if (!DATA) { cont.innerHTML = '<div class="msg warn">Primero carga los datos (pestaña Datos).</div>'; return; }
   if (!AUTZ) {
     cont.innerHTML = `<div class="card"><h2>Cotización con precio autorizado</h2>
-      <p style="margin:0 0 8px">Sirve para cotizar al cliente con los precios que autorizó Gerencia. Los precios no se pueden cambiar. Las cantidades pueden subir o bajar hasta 15% sobre lo autorizado. No se pueden agregar ni quitar artículos.</p>
+      <p style="margin:0 0 8px">Sirve para cotizar al cliente con los precios que autorizó Gerencia. Los precios no se pueden cambiar. Las cantidades se pueden cambiar libremente, pero el total a cotizar no puede ser menor al 90% del total autorizado: si baja de ahí, hay que volver a pedir autorización. No se pueden agregar ni quitar artículos.</p>
       <ol style="margin:0 0 12px;padding-left:20px"><li>Escanea con la cámara el QR de la imagen de autorización que te envió Gerencia.</li><li>Toca Copiar.</li><li>Vuelve aquí y toca Leer autorización.</li></ol>
       <button class="btn" data-act="leer" type="button">Leer autorización</button></div>`; return;
   }
@@ -764,13 +762,13 @@ function renderAutz() {
     <button class="btn" data-act="generar" type="button" style="flex:0 0 auto">Generar imagen para el cliente</button>
     <button class="btn sec" data-act="leer" type="button" style="flex:0 0 auto">Leer otra autorización</button>
     <button class="btn bad" data-act="descartar" type="button" style="flex:0 0 auto">Descartar</button></div>
-    <dl class="kv" style="margin-bottom:10px"><dt>Autorización</dt><dd>${esc(z.con)}</dd><dt>Vigente hasta</dt><dd>${fmtISO(z.val)}</dd><dt>Total autorizado (sin I.V.A.)</dt><dd>${money(st.base0)}</dd></dl>
+    <dl class="kv" style="margin-bottom:10px"><dt>Autorización</dt><dd>${esc(z.con)}</dd><dt>Vigente hasta</dt><dd>${fmtISO(z.val)}</dd><dt>Total autorizado (sin I.V.A.)</dt><dd>${money(st.base0)}</dd><dt>Mínimo a cotizar (90%)</dt><dd>${money(st.min)}</dd></dl>
     <div id="zAviso"></div>
-    <div class="scroll lst"><table class="tbl" id="zTabla"><thead><tr><th class="l">Artículo</th><th>Precio autorizado</th><th>Cant. autorizada</th><th>Rango permitido</th><th>Cant. a cotizar</th><th>Total sin I.V.A.</th></tr></thead><tbody>`;
+    <div class="scroll lst"><table class="tbl" id="zTabla"><thead><tr><th class="l">Artículo</th><th>Precio autorizado</th><th>Cant. autorizada</th><th>Cant. a cotizar</th><th>Total sin I.V.A.</th></tr></thead><tbody>`;
   z.lines.forEach((l, i) => {
     const f = st.filas[i];
     h += `<tr data-i="${i}"><td class="name l"><strong>${esc(l.sku)}</strong>${f.it && !f.it[7] ? ' <span class="tag warn">inactivo</span>' : ""}<small>${esc(f.it ? f.it[1] : "")}</small><small class="flag"></small></td>
-      <td>${money(l.precio)}</td><td>${l.cant0}</td><td>${f.lim.lo} a ${f.lim.hi}</td>
+      <td>${money(l.precio)}</td><td>${l.cant0}</td>
       <td><input type="text" inputmode="decimal" data-f="cant" value="${esc(l.cant)}"></td><td class="c-total"></td></tr>`;
   });
   h += `</tbody></table></div><div id="zTotales" class="card" style="margin-top:12px"></div>`;
@@ -783,7 +781,7 @@ function pintarAutz() {
     $(".flag", tr).innerHTML = f.msg ? `<span class="over">${esc(f.msg)}</span>` : "";
   });
   const dif = st.base0 > 0 ? (st.base - st.base0) / st.base0 : 0;
-  $("#zAviso").innerHTML = st.venc ? `<div class="msg bad">${esc(st.motivo)}</div>` : (!st.cli ? `<div class="msg bad">${esc(st.motivo)}</div>` : "");
+  $("#zAviso").innerHTML = st.venc ? `<div class="msg bad">${esc(st.motivo)}</div>` : (!st.cli ? `<div class="msg bad">${esc(st.motivo)}</div>` : (st.bajo ? `<div class="msg bad"><strong>Advertencia:</strong> el total a cotizar es menor al 90% del total autorizado. Para este nuevo negocio debe volver a pedir autorización a Gerencia. No se puede generar la imagen.</div>` : ""));
   $("#zTotales").innerHTML = `<dl class="kv"><dt>Total a cotizar (sin I.V.A.)</dt><dd>${money(st.base)}</dd><dt>I.V.A. (13%)</dt><dd>${money(rd(st.fin - st.base))}</dd><dt>Total + I.V.A.</dt><dd>${money(st.fin)}</dd>
     <dt>Diferencia contra lo autorizado</dt><dd>${(dif >= 0 ? "+" : "") + rd(dif * 100).toFixed(2)}%</dd></dl>${st.ok ? "" : `<div class="msg bad">${esc(st.motivo)}</div>`}`;
 }
