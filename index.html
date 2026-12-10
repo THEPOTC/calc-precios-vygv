@@ -159,6 +159,7 @@ input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);ou
     <button class="btn" id="lExportar" type="button" style="flex:0 0 auto">Exportar imagen</button>
     <button class="btn sec" id="lDesdeQR" type="button" style="flex:0 0 auto">Cargar lista desde QR</button>
     <button class="btn sec" id="lExcel" type="button" style="flex:0 0 auto">Exportar Excel</button>
+    <button class="btn sec" id="lZoho" type="button" style="flex:0 0 auto">Estimación para Zoho</button>
     <button class="btn aut" id="lAutorizar" type="button" style="flex:0 0 auto">Pedir autorización</button>
   </div>
   <div class="scroll lst"><table class="tbl" id="lTabla"></table></div>
@@ -361,7 +362,7 @@ async function idbDel(k) { const db = await idb(); return new Promise((res, rej)
 // (IndexedDB "precios-vendedores" y claves "pv_"), distinto al de las apps de gerencia, aunque esten en el mismo sitio web.
 // item = [codigo, nombre, costo(siempre null aqui), descMax, stock(siempre null aqui), categoria, subcategoria, activo, AAA, A, B, C]
 // cliente = [vendedor, zona, codigo, nombre, categ, grupo]
-const VERSION_APP = "Vendedores 2.9";
+const VERSION_APP = "Vendedores 2.10";
 let DATA = null, BLOB = null, IDX = new Map(), SRCH = [];
 let CFG = Object.assign({ categoria: "AAA", cliente: "" }, lsGet("cfg", {}));
 let CALC = { sku: null, valor: 0 };
@@ -1290,6 +1291,50 @@ function exportarOfertaExcel(pares) {
   })();
 }
 $("#lExcel").onclick = () => exportarOfertaExcel(LINES.map(L => getItem(L.sku) ? { it: getItem(L.sku), r: calcular(getItem(L.sku), categoriaActiva(), "desc", L.valor), cant: L.cant } : null).filter(Boolean));
+
+/* ====================== ESTIMACION PARA ZOHO BOOKS (CSV de importacion) ====================== */
+// Formato: doc 44 (Formato CSV OV y Cotizacion Zoho Books MASACA). Un archivo por bodega, sin precio: Zoho aplica la lista del cliente.
+const ZOHO_COLS = ["Estimate Date", "Estimate Number", "Estimate Status", "Customer Name", "Expiry Date", "PurchaseOrder", "Template Name", "Currency Code", "Exchange Rate", "Discount Type", "Is Discount Before Tax", "Entity Discount Percent", "Item Name", "SKU", "Item Desc", "Quantity", "Usage unit", "Item Price", "Is Inclusive Tax", "Discount", "Discount Amount", "Item Tax", "Item Tax %", "Item Tax Type", "Shipping Charge", "Adjustment", "Adjustment Description", "Sales person", "Notes", "Terms & Conditions", "Subject"];
+// Bodega Pesado: codigos de categoria (ultimos 3 digitos del campo categoria) de acero, tuberia pesada, varilla, cumbreras/botaguas/cerramientos, laminas de techo, perlin y canoas.
+const COD_PESADO = [116, 121, 122, 125, 128, 138, 147];
+const SIN_VENDEDOR = ["sin vendedor", "masaca epic", "intercompany"];
+function bodegaDe(it) {
+  const m = /(\d{3})\s*$/.exec(String(it[5] || it[6] || "").trim());
+  return m && COD_PESADO.indexOf(+m[1]) >= 0 ? "Pesado" : "Almacen";
+}
+function csvZoho(filas) {   // filas: arrays; los strings van entre comillas, los numeros sin comillas
+  const c = v => typeof v === "number" ? String(v) : '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"';
+  return "﻿" + [ZOHO_COLS].concat(filas).map(f => f.map(c).join(",")).join("\r\n") + "\r\n";
+}
+async function exportarZoho() {
+  const cli = clienteActual(); if (!cli) return toast("Elige un cliente primero");
+  const pares = LINES.map(L => { const it = getItem(L.sku); return it ? { it, r: calcular(it, categoriaActiva(), "desc", L.valor), cant: L.cant } : null; }).filter(Boolean);
+  if (!pares.length) return toast("No hay articulos para exportar");
+  const gr = { Almacen: [], Pesado: [] };
+  for (const p of pares) {
+    if (!(p.cant > 0)) return toast("Falta la cantidad en " + p.it[0]);
+    if (p.r.desc != null && p.r.desc > p.it[3] + 1e-6) return toast(MSG_EXCESO_VEND);
+    gr[bodegaDe(p.it)].push(p);
+  }
+  const hoy = new Date(), fecha = isoDate(hoy), datos = DATA && DATA.generado ? isoDate(new Date(DATA.generado)) : fecha;
+  const vend = SIN_VENDEDOR.indexOf(norm(cli[0])) >= 0 ? "" : cli[0], files = [], resumen = [];
+  for (const b of ["Almacen", "Pesado"]) {
+    if (!gr[b].length) continue;
+    const bn = b === "Pesado" ? "Pesado" : "Almacén General";
+    const filas = gr[b].map(p => {
+      const d = p.r.desc != null && p.r.desc > 0.00005 ? Math.min(100, Math.round(p.r.desc * 10000) / 100) : "";
+      return [fecha, "", "draft", cli[3], "", "", "", "CRC", 1, "item_level", "true", 0, p.it[1], p.it[0], "", p.cant, "[Unid]", "", "FALSE", d, "", "", "", "", 0, 0, "", vend,
+        "Cotización generada desde la app de vendedores MASACA (datos de Zoho al " + datos + "). Bodega: " + bn + ". Código de cliente " + cli[2] + ".", "", "Cotización " + bn + " – " + cli[3]];
+    });
+    const nom = "Cotizacion_" + b + "_" + cli[2] + "_" + fecha.replace(/-/g, "") + ".csv";
+    files.push(new File([csvZoho(filas)], nom, { type: "text/csv" })); resumen.push(bn + " " + filas.length);
+  }
+  try { if (navigator.canShare && navigator.canShare({ files })) { await navigator.share({ files, title: "Cotización Zoho Books" }); return; } }
+  catch (e) { if (e && e.name === "AbortError") return; }
+  files.forEach((f, i) => setTimeout(() => { const a = document.createElement("a"); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); }, i * 500));
+  toast("Estimación Zoho: " + resumen.join(", ") + " líneas. " + (files.length > 1 ? files.length + " archivos descargados" : "Archivo descargado"));
+}
+$("#lZoho").onclick = exportarZoho;
 
 /* ====================== CLIENTES ====================== */
 function renderClientes() {
