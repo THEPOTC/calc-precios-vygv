@@ -269,6 +269,12 @@ input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);ou
     <button class="btn sec" id="dsCerrar" type="button">Cerrar</button></div>
 </div></div>
 
+<div class="overlay" id="ovZoho"><div class="modal" style="max-width:480px">
+  <h2 style="margin:0 0 6px;color:var(--ink);text-transform:none;font-size:19px;letter-spacing:0">Estimación para Zoho</h2>
+  <pre id="zhLista" style="white-space:pre-wrap;font-size:13px;margin:6px 0 10px"></pre>
+  <div class="row"><button class="btn" id="zhDescargar" type="button">Descargar</button><button class="btn sec" id="zhCompartir" type="button">Compartir</button><button class="btn sec" id="zhCerrar" type="button">Cerrar</button></div>
+</div></div>
+
 <div class="overlay" id="ovVence"><div class="modal" style="max-width:480px">
   <h2>Actualiza los precios</h2>
   <div id="vnTexto" class="msg bad"></div>
@@ -1329,11 +1335,22 @@ async function exportarZoho() {
     const nom = "Cotizacion_" + b + "_" + cli[2] + "_" + fecha.replace(/-/g, "") + ".csv";
     files.push(new File([csvZoho(filas)], nom, { type: "text/csv" })); resumen.push(bn + " " + filas.length);
   }
-  try { if (navigator.canShare && navigator.canShare({ files })) { await navigator.share({ files, title: "Cotización Zoho Books" }); return; } }
-  catch (e) { if (e && e.name === "AbortError") return; }
-  files.forEach((f, i) => setTimeout(() => { const a = document.createElement("a"); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); }, i * 500));
-  toast("Estimación Zoho: " + resumen.join(", ") + " líneas. " + (files.length > 1 ? files.length + " archivos descargados" : "Archivo descargado"));
+  ZOHO_FILES = files; ZOHO_RES = resumen;
+  $("#zhLista").textContent = files.map((f, i) => f.name + " (" + resumen[i] + " líneas)").join("\n");
+  $("#zhCompartir").style.display = navigator.canShare && navigator.canShare({ files }) ? "" : "none";
+  $("#ovZoho").classList.add("on");
 }
+let ZOHO_FILES = [], ZOHO_RES = [];
+$("#zhDescargar").onclick = () => {
+  ZOHO_FILES.forEach((f, i) => setTimeout(() => { const a = document.createElement("a"); a.href = URL.createObjectURL(f); a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); }, i * 500));
+  $("#ovZoho").classList.remove("on"); toast(ZOHO_FILES.length > 1 ? ZOHO_FILES.length + " archivos descargados" : "Archivo descargado");
+};
+$("#zhCompartir").onclick = async () => {
+  $("#ovZoho").classList.remove("on");
+  try { await navigator.share({ files: ZOHO_FILES, title: "Cotización Zoho Books" }); }
+  catch (e) { if (e && e.name !== "AbortError") toast("No se pudo compartir: usa Descargar"); }
+};
+$("#zhCerrar").onclick = () => $("#ovZoho").classList.remove("on");
 $("#lZoho").onclick = exportarZoho;
 
 /* ====================== CLIENTES ====================== */
